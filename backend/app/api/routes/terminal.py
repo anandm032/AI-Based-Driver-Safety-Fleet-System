@@ -342,27 +342,52 @@ def _get_yolo_model():
     return _YOLO_MODEL
 
 
+def _diagonal_strap_score(chest_gray: np.ndarray, left_to_right: bool) -> float:
+    """Measure edge energy along a diagonal band across the chest box."""
+    h, w = chest_gray.shape[:2]
+    if h < 12 or w < 12:
+        return 0.0
+    gx = np.abs(cv2.Sobel(chest_gray, cv2.CV_64F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(chest_gray, cv2.CV_64F, 0, 1, ksize=3))
+    edge_mag = gx + gy
+
+    # Sample ~60 points along the diagonal and average a 5px neighborhood around each point
+    steps = 60
+    ys = np.linspace(int(h * 0.1), int(h * 0.9), steps).astype(int)
+    if left_to_right:
+        xs = np.linspace(int(w * 0.15), int(w * 0.85), steps).astype(int)
+    else:
+        xs = np.linspace(int(w * 0.85), int(w * 0.15), steps).astype(int)
+
+    samples: list[float] = []
+    for x, y in zip(xs, ys):
+        y0, y1 = max(0, y - 2), min(h, y + 3)
+        x0, x1 = max(0, x - 2), min(w, x + 3)
+        patch = edge_mag[y0:y1, x0:x1]
+        if patch.size > 0:
+            samples.append(float(np.mean(patch)))
+    return float(np.mean(samples)) if samples else 0.0
+
+
 def _estimate_person_cues(frame: np.ndarray, person_box: tuple[int, int, int, int] | None):
-    """Lightweight prototype heuristics on a detected person box for eye detail and chest/seatbelt edges."""
+    """Prototype cues on a person box: eye detail, chest edge density, and diagonal strap score."""
     if person_box is None:
-        return None, None
+        return None, None, None
     x1, y1, x2, y2 = person_box
     h_img, w_img = frame.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
     x2, y2 = min(w_img, x2), min(h_img, y2)
     pw, ph = x2 - x1, y2 - y1
     if pw < 60 or ph < 80:
-        return None, None
+        return None, None, None
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    # Eye band: roughly 14%-28% down from top of person box, center 55% width
     ey1, ey2 = y1 + int(ph * 0.14), y1 + int(ph * 0.28)
     ex1, ex2 = x1 + int(pw * 0.22), x1 + int(pw * 0.78)
     eye_crop = gray[ey1:ey2, ex1:ex2]
     eye_lap_var = float(cv2.Laplacian(eye_crop, cv2.CV_64F).var()) if eye_crop.size > 0 else 999.0
 
-    # Chest/seatbelt band: roughly 35%-72% down from top of person box, center 65% width
     cy1, cy2 = y1 + int(ph * 0.35), y1 + int(ph * 0.72)
     cx1, cx2 = x1 + int(pw * 0.18), x1 + int(pw * 0.82)
     chest_crop = gray[cy1:cy2, cx1:cx2]
@@ -370,7 +395,12 @@ def _estimate_person_cues(frame: np.ndarray, person_box: tuple[int, int, int, in
     sobely = np.abs(cv2.Sobel(chest_crop, cv2.CV_64F, 0, 1, ksize=3))
     diag_energy = float(np.mean((sobelx + sobely) > 65)) if chest_crop.size > 0 else 1.0
 
-    return eye_lap_var, diag_energy
+    strap_score = max(
+        _diagonal_strap_score(chest_crop, left_to_right=True),
+        _diagonal_strap_score(chest_crop, left_to_right=False),
+    )
+
+    return eye_lap_var, diag_energy, strap_score
 
 
 class WebcamFrameRequest(BaseModel):
@@ -415,14 +445,14 @@ def terminal_analyze_webcam_frame(payload: WebcamFrameRequest, db: Session = Dep
                             best_person_area = area
                             best_person_box = (x1, y1, x2, y2)
 
-        eye_sharpness, chest_edge_ratio = _estimate_person_cues(frame, best_person_box)
+        eye_sharpness, chest_edge_ratio, strap_score = _estimate_person_cues(frame, best_person_box)
 
         detected_violation: str | None = None
         confidence = 0.0
         yolo_note = f" [YOLO err: {_YOLO_ERR}]" if (_YOLO_ERR and model is None) else ""
         cue_info = ""
-        if eye_sharpness is not None and chest_edge_ratio is not None:
-            cue_info = f" (eye_var={eye_sharpness:.1f}, chest_edge={chest_edge_ratio:.3f})"
+        if eye_sharpness is not None and chest_edge_ratio is not None and strap_score is not None:
+            cue_info = f" (eye_var={eye_sharpness:.1f}, chest_edge={chest_edge_ratio:.3f}, strap={strap_score:.1f})"
         reason = f"No violation triggered{cue_info}{yolo_note}"
 
         if payload.focus_mode == "auto":
@@ -434,10 +464,10 @@ def terminal_analyze_webcam_frame(payload: WebcamFrameRequest, db: Session = Dep
                 detected_violation = "drowsiness"
                 confidence = 0.78
                 reason = f"Low eye-region detail/closure heuristic on person box (eye_var={eye_sharpness:.1f})"
-            elif chest_edge_ratio is not None and chest_edge_ratio < 0.045:
+            elif strap_score is not None and strap_score < 22.0:
                 detected_violation = "seatbelt"
                 confidence = 0.77
-                reason = f"Low diagonal/strap edge density across chest region (chest_edge={chest_edge_ratio:.3f})"
+                reason = f"Low diagonal strap edge score across chest region (strap={strap_score:.1f})"
         elif payload.focus_mode in ("phone_usage", "seatbelt", "smoking", "drowsiness"):
             detected_violation = payload.focus_mode
             confidence = 0.86
