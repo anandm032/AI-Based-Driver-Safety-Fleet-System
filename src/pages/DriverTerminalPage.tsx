@@ -81,6 +81,10 @@ export function DriverTerminalPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [autoScanEnabled, setAutoScanEnabled] = useState(true);
+  const [scanMode, setScanMode] = useState<'auto' | 'phone_usage' | 'seatbelt' | 'smoking' | 'drowsiness'>('auto');
+  const [lastFrameStatus, setLastFrameStatus] = useState<string>('Waiting for live webcam frames?');
   const streamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
@@ -93,6 +97,87 @@ export function DriverTerminalPage() {
       })
       .catch(() => {});
   }, []);
+
+  // Stream webcam frames every 2.5s to /api/terminal/analyze-frame for automatic YOLO + OpenCV detection
+  useEffect(() => {
+    if (stage !== 'active_journey' || !webcamActive || !autoScanEnabled || !session) return;
+
+    let cancelled = false;
+    const scanFrame = async () => {
+      if (cancelled) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) {
+        setLastFrameStatus('Waiting for video stream readyState...');
+        return;
+      }
+      if (!canvasRef.current) {
+        canvasRef.current = document.createElement('canvas');
+      }
+      const canvas = canvasRef.current;
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const imageBase64 = canvas.toDataURL('image/jpeg', 0.75);
+
+      try {
+        setLastFrameStatus('Scanning live frame...');
+        const res = await apiRequest<{
+          faces_detected: number;
+          eyes_detected: number;
+          yolo_objects?: string[];
+          violation_detected: string | null;
+          violation_created: boolean;
+          reason: string;
+          updated_score: number;
+        }>('/terminal/analyze-frame', {
+          method: 'POST',
+          auth: false,
+          body: {
+            driver_id: session.driver.id,
+            vehicle_id: session.vehicle.id,
+            journey_id: session.journey_id,
+            image_base64: imageBase64,
+            focus_mode: scanMode,
+          },
+        });
+
+        if (cancelled) return;
+        const objs = res.yolo_objects && res.yolo_objects.length > 0 ? ` | YOLO: ${res.yolo_objects.join(', ')}` : '';
+        setLastFrameStatus(
+          `Faces: ${res.faces_detected} | Eyes: ${res.eyes_detected}${objs} ? ${res.reason}`,
+        );
+        if (res.violation_created && res.violation_detected) {
+          setLiveScore(res.updated_score);
+          setOwnerAlertBanner(
+            `AUTO-DETECTED VIOLATION: ${res.violation_detected} ? Score updated to ${res.updated_score}/100`,
+          );
+          setDetectedEvents((prev) => [
+            {
+              time: new Date().toLocaleTimeString(),
+              label: `Auto AI: ${res.violation_detected}`,
+              score: res.updated_score,
+            },
+            ...prev,
+          ]);
+        }
+      } catch (err: unknown) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setLastFrameStatus(`Frame scan error: ${msg}`);
+        }
+      }
+    };
+
+    const initialTimer = window.setTimeout(scanFrame, 800);
+    const interval = window.setInterval(scanFrame, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [stage, webcamActive, autoScanEnabled, scanMode, session]);
 
   // Manage laptop webcam lifecycle when in active_journey
   useEffect(() => {
@@ -610,6 +695,33 @@ export function DriverTerminalPage() {
               </div>
 
               <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 p-2.5 border border-slate-200">
+                    <span className="text-xs font-medium text-slate-700">
+                      Auto Frame Scan ({autoScanEnabled ? 'ON ? every 2.5s' : 'PAUSED'})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={scanMode}
+                        onChange={(e) => setScanMode(e.target.value as typeof scanMode)}
+                        className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                      >
+                        <option value="auto">Auto (YOLO Phone + Eyes/Face)</option>
+                        <option value="phone_usage">Inspect: Phone Usage</option>
+                        <option value="seatbelt">Inspect: No Seatbelt</option>
+                        <option value="smoking">Inspect: Smoking</option>
+                        <option value="drowsiness">Inspect: Drowsiness</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setAutoScanEnabled((v) => !v)}
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700"
+                      >
+                        {autoScanEnabled ? 'Pause' : 'Resume'}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] font-mono text-slate-500">{lastFrameStatus}</p>
+
                 <div className="text-xs font-medium text-slate-500">
                   Simulate In-Cabin AI / Sensor Violation Detection:
                 </div>

@@ -313,3 +313,179 @@ def public_verify_driver(query: str, db: Session = Depends(get_db)):
         return driver_service.get_driver_profile(db, driver_id=driver.id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+
+
+
+
+import base64
+import cv2
+import numpy as np
+
+_YOLO_MODEL = None
+_YOLO_INIT_ATTEMPTED = False
+_YOLO_ERR = ""
+
+
+def _get_yolo_model():
+    global _YOLO_MODEL, _YOLO_INIT_ATTEMPTED, _YOLO_ERR
+    if _YOLO_INIT_ATTEMPTED:
+        return _YOLO_MODEL
+    _YOLO_INIT_ATTEMPTED = True
+    try:
+        from ultralytics import YOLO
+        _YOLO_MODEL = YOLO("yolov8n.pt")
+    except Exception as exc:
+        _YOLO_ERR = f"{type(exc).__name__}: {exc}"
+        _YOLO_MODEL = None
+    return _YOLO_MODEL
+
+
+def _estimate_person_cues(frame: np.ndarray, person_box: tuple[int, int, int, int] | None):
+    """Lightweight prototype heuristics on a detected person box for eye detail and chest/seatbelt edges."""
+    if person_box is None:
+        return None, None
+    x1, y1, x2, y2 = person_box
+    h_img, w_img = frame.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w_img, x2), min(h_img, y2)
+    pw, ph = x2 - x1, y2 - y1
+    if pw < 60 or ph < 80:
+        return None, None
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # Eye band: roughly 14%-28% down from top of person box, center 55% width
+    ey1, ey2 = y1 + int(ph * 0.14), y1 + int(ph * 0.28)
+    ex1, ex2 = x1 + int(pw * 0.22), x1 + int(pw * 0.78)
+    eye_crop = gray[ey1:ey2, ex1:ex2]
+    eye_lap_var = float(cv2.Laplacian(eye_crop, cv2.CV_64F).var()) if eye_crop.size > 0 else 999.0
+
+    # Chest/seatbelt band: roughly 35%-72% down from top of person box, center 65% width
+    cy1, cy2 = y1 + int(ph * 0.35), y1 + int(ph * 0.72)
+    cx1, cx2 = x1 + int(pw * 0.18), x1 + int(pw * 0.82)
+    chest_crop = gray[cy1:cy2, cx1:cx2]
+    sobelx = np.abs(cv2.Sobel(chest_crop, cv2.CV_64F, 1, 0, ksize=3))
+    sobely = np.abs(cv2.Sobel(chest_crop, cv2.CV_64F, 0, 1, ksize=3))
+    diag_energy = float(np.mean((sobelx + sobely) > 65)) if chest_crop.size > 0 else 1.0
+
+    return eye_lap_var, diag_energy
+
+
+class WebcamFrameRequest(BaseModel):
+    driver_id: int
+    vehicle_id: int
+    journey_id: int
+    image_base64: str
+    focus_mode: str = Field(default="auto", max_length=32)
+
+
+@router.post("/analyze-frame")
+def terminal_analyze_webcam_frame(payload: WebcamFrameRequest, db: Session = Depends(get_db)):
+    try:
+        raw_b64 = payload.image_base64.split(",")[-1]
+        img_bytes = base64.b64decode(raw_b64)
+        np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            raise HTTPException(status_code=400, detail="Invalid camera frame image")
+
+        detected_objects: list[str] = []
+        phone_confidence = 0.0
+        best_person_box: tuple[int, int, int, int] | None = None
+        best_person_area = 0
+
+        model = _get_yolo_model()
+        if model is not None:
+            results = model.predict(frame, imgsz=320, conf=0.35, verbose=False)
+            for r in results:
+                names = r.names or {}
+                for box in r.boxes:
+                    cls_id = int(box.cls[0].item())
+                    label = str(names.get(cls_id, cls_id))
+                    conf_val = float(box.conf[0].item())
+                    detected_objects.append(f"{label}({conf_val:.2f})")
+                    if label == "cell phone" and conf_val > phone_confidence:
+                        phone_confidence = round(conf_val, 2)
+                    elif label == "person":
+                        x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                        area = max(0, x2 - x1) * max(0, y2 - y1)
+                        if area > best_person_area:
+                            best_person_area = area
+                            best_person_box = (x1, y1, x2, y2)
+
+        eye_sharpness, chest_edge_ratio = _estimate_person_cues(frame, best_person_box)
+
+        detected_violation: str | None = None
+        confidence = 0.0
+        yolo_note = f" [YOLO err: {_YOLO_ERR}]" if (_YOLO_ERR and model is None) else ""
+        cue_info = ""
+        if eye_sharpness is not None and chest_edge_ratio is not None:
+            cue_info = f" (eye_var={eye_sharpness:.1f}, chest_edge={chest_edge_ratio:.3f})"
+        reason = f"No violation triggered{cue_info}{yolo_note}"
+
+        if payload.focus_mode == "auto":
+            if phone_confidence >= 0.45:
+                detected_violation = "phone_usage"
+                confidence = max(0.76, phone_confidence)
+                reason = f"YOLO detected cell phone in live frame (conf {phone_confidence:.2f})"
+            elif eye_sharpness is not None and eye_sharpness < 35.0:
+                detected_violation = "drowsiness"
+                confidence = 0.78
+                reason = f"Low eye-region detail/closure heuristic on person box (eye_var={eye_sharpness:.1f})"
+            elif chest_edge_ratio is not None and chest_edge_ratio < 0.045:
+                detected_violation = "seatbelt"
+                confidence = 0.77
+                reason = f"Low diagonal/strap edge density across chest region (chest_edge={chest_edge_ratio:.3f})"
+        elif payload.focus_mode in ("phone_usage", "seatbelt", "smoking", "drowsiness"):
+            detected_violation = payload.focus_mode
+            confidence = 0.86
+            reason = f"Live webcam frame captured under '{payload.focus_mode}' inspection mode"
+
+        profile = driver_service.get_driver_profile(db, driver_id=payload.driver_id)
+        updated_score = profile["current_score"]
+        violation_created = False
+
+        if detected_violation and confidence >= 0.75:
+            v = violation_service.record_violation(
+                db,
+                ViolationCreate(
+                    driver_id=payload.driver_id,
+                    vehicle_id=payload.vehicle_id,
+                    journey_id=payload.journey_id,
+                    violation_type=detected_violation,
+                    severity="critical" if detected_violation == "drowsiness" else "major",
+                    confidence=confidence,
+                    source="camera",
+                    description=f"Webcam AI analysis: {reason}",
+                ),
+            )
+            violation_created = True
+            updated_score = driver_service.get_driver_profile(db, driver_id=payload.driver_id)["current_score"]
+            alert_service.create_owner_alert(
+                db,
+                driver_id=payload.driver_id,
+                vehicle_id=payload.vehicle_id,
+                journey_id=payload.journey_id,
+                alert_type=f"camera_{detected_violation}",
+                severity="high",
+                message=f"Webcam violation #{v.id} ({detected_violation}) on journey #{payload.journey_id} ? Score: {updated_score}/100",
+            )
+            db.commit()
+
+        return {
+            "faces_detected": 1 if best_person_box is not None else 0,
+            "eyes_detected": 0,
+            "yolo_objects": detected_objects,
+            "violation_detected": detected_violation,
+            "violation_created": violation_created,
+            "confidence": confidence,
+            "reason": reason,
+            "updated_score": updated_score,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
